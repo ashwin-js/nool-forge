@@ -1,0 +1,31 @@
+[project]
+name = "noolforge"
+version = "0.1.0"
+description = "Transform Tamil PDFs into clean, Kindle-friendly EPUB 3 books with automatic local OCR fallback."
+readme = "README.md"
+authors = [
+    { name = "ashwin-js", email = "ashwinjsoff@gmail.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "lxml>=5.0",
+    "ocr-tamil",
+    "open-tamil>=1.1",
+    "pillow>=10.0",
+    "pymupdf>=1.24",
+]
+
+[project.scripts]
+nool-forge = "noolforge:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "noolforge"

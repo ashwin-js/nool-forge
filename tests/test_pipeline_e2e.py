@@ -1,0 +1,264 @@
+"""End-to-end pipeline tests covering direct Unicode PDFs and hybrid OCR fallback."""
+
+from pathlib import Path
+import zipfile
+
+import pytest
+import pymupdf
+
+from noolforge.cli import convert_pdf_to_epub
+from noolforge.models import ExtractionMode, OcrPolicy
+from noolforge.ocr_engine import OcrConfig, TamilOcrEngine
+from noolforge.styles import resolve_font_files
+
+
+class _NeverRunOcrEngine(TamilOcrEngine):
+    def process_page(self, *args, **kwargs):  # type: ignore[override]
+        raise AssertionError("OCR engine should never be invoked on extractable Unicode PDFs")
+
+
+class _StubOcrModel:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def predict(self, image_paths: list[str]) -> list[list[tuple]]:
+        self.calls += 1
+        # Simulate ocr_tamil details=2 output: (text, conf, (poly, line_num))
+        return [
+            [
+                ("அத்தியாயம்", 0.96, ([[80, 60], [260, 60], [260, 100], [80, 100]], 1)),
+                ("1", 0.99, ([[275, 60], [305, 60], [305, 100], [275, 100]], 1)),
+                ("இது", 0.94, ([[60, 150], [120, 150], [120, 178], [60, 178]], 2)),
+                ("ஸ்கேன்", 0.93, ([[130, 150], [240, 150], [240, 178], [130, 178]], 2)),
+                ("செய்யப்", 0.92, ([[250, 150], [350, 150], [350, 178], [250, 178]], 2)),
+                ("பட்ட", 0.91, ([[60, 185], [130, 185], [130, 213], [60, 213]], 3)),
+                ("பக்கம்.", 0.95, ([[140, 185], [240, 185], [240, 213], [140, 213]], 3)),
+            ]
+            for _ in image_paths
+        ]
+
+
+def _tamil_font_path() -> Path:
+    for f in resolve_font_files():
+        if "NotoSerifTamil-Regular" in f.name:
+            return f
+    raise RuntimeError("Bundled NotoSerifTamil-Regular.ttf not found")
+
+
+def test_e2e_unicode_pdf_skips_ocr(tmp_path: Path):
+    font_path = _tamil_font_path()
+    pdf_path = tmp_path / "unicode_book.pdf"
+
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p1.insert_textbox(pymupdf.Rect(140, 60, 460, 110), "1. தமிழ் கதை", fontname="NotoTamil", fontsize=20)
+    p1.insert_textbox(
+        pymupdf.Rect(60, 130, 530, 400),
+        "அவர் விரைவாகக் குறிப்\nபிட்டிருந்தார். தமிழ் நூல் மிக அழகாக உள்ளது.",
+        fontname="NotoTamil",
+        fontsize=12,
+    )
+    doc.set_metadata({"title": "தமிழ் கதைகள்", "author": "சோதனை ஆசிரியர்"})
+    doc.set_toc([[1, "1. தமிழ் கதை", 1]])
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_epub = tmp_path / "unicode_book.epub"
+    res = convert_pdf_to_epub(
+        pdf_path,
+        out_epub,
+        ocr_policy=OcrPolicy.AUTO,
+        build_dir=tmp_path / "build",
+        ocr_engine=_NeverRunOcrEngine(),
+    )
+
+    assert res.direct_pages == 1
+    assert res.ocr_pages == 0
+    assert out_epub.is_file()
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ch_text = zf.read("OEBPS/xhtml/ch_001.xhtml").decode("utf-8")
+        assert "குறிப்பிட்டிருந்தார்" in ch_text
+        assert "1. தமிழ் கதை" in ch_text
+
+
+def test_e2e_hybrid_pdf_routes_only_scanned_page_to_ocr_and_caches(tmp_path: Path):
+    font_path = _tamil_font_path()
+
+    # Render a scanned PNG for page 1
+    tmp_doc = pymupdf.open()
+    sp = tmp_doc.new_page(width=400, height=550)
+    sp.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    sp.insert_textbox(pymupdf.Rect(50, 50, 350, 200), "அத்தியாயம் 1", fontname="NotoTamil", fontsize=18)
+    scan_png = tmp_path / "p1_scan.png"
+    sp.get_pixmap(dpi=150, alpha=False).save(str(scan_png))
+    tmp_doc.close()
+
+    pdf_path = tmp_path / "hybrid_book.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=400, height=550)
+    p1.insert_image(p1.rect, filename=str(scan_png))
+
+    p2 = doc.new_page(width=400, height=550)
+    p2.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p2.insert_textbox(
+        pymupdf.Rect(50, 80, 350, 300),
+        "இரண்டாவது பக்கம் நேரடியாக PDF-இல் இருந்து எடுக்கப்பட்டது.",
+        fontname="NotoTamil",
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    stub_model = _StubOcrModel()
+    engine = TamilOcrEngine(
+        config=OcrConfig(dpi=150, use_cache=True),
+        cache_dir=tmp_path / "build" / "hybrid_book" / "ocr_cache",
+    )
+    engine._ocr = stub_model  # inject stub without network weight download
+
+    out_epub = tmp_path / "hybrid.epub"
+    res = convert_pdf_to_epub(
+        pdf_path,
+        out_epub,
+        title="கலப்பு நூல்",
+        authors="ஆசிரியர்",
+        build_dir=tmp_path / "build",
+        ocr_engine=engine,
+    )
+
+    assert res.page_modes[0][1] == ExtractionMode.OCR
+    assert res.page_modes[1][1] == ExtractionMode.DIRECT
+    assert res.ocr_pages == 1
+    assert res.direct_pages == 1
+    assert stub_model.calls == 1
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ch_text = zf.read("OEBPS/xhtml/ch_001.xhtml").decode("utf-8")
+        assert "செய்யப்பட்ட" in ch_text
+        assert "நேரடியாக PDF-இல்" in ch_text
+
+    # Second run reuses OCR disk cache without calling model again
+    res2 = convert_pdf_to_epub(
+        pdf_path,
+        out_epub,
+        title="கலப்பு நூல்",
+        authors="ஆசிரியர்",
+        build_dir=tmp_path / "build",
+        ocr_engine=engine,
+    )
+    assert res2.ocr_pages == 1
+    assert stub_model.calls == 1
+
+
+def test_e2e_start_page_skips_cover_without_invoking_ocr(tmp_path: Path):
+    font_path = _tamil_font_path()
+
+    # Render a scanned book cover for page 1
+    tmp_doc = pymupdf.open()
+    cp = tmp_doc.new_page(width=400, height=550)
+    cp.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    cp.insert_textbox(pymupdf.Rect(50, 80, 350, 220), "அட்டைப் படம்", fontname="NotoTamil", fontsize=22)
+    cover_png = tmp_path / "cover_scan.png"
+    cp.get_pixmap(dpi=150, alpha=False).save(str(cover_png))
+    tmp_doc.close()
+
+    pdf_path = tmp_path / "with_cover.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=400, height=550)
+    p1.insert_image(p1.rect, filename=str(cover_png))
+
+    p2 = doc.new_page(width=400, height=550)
+    p2.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p2.insert_textbox(pymupdf.Rect(50, 80, 350, 300), "உரிமைப் பக்கம்", fontname="NotoTamil", fontsize=12)
+
+    p3 = doc.new_page(width=400, height=550)
+    p3.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p3.insert_textbox(
+        pymupdf.Rect(50, 80, 350, 300),
+        "முதல் கதை இங்கிருந்து தொடங்குகிறது.",
+        fontname="NotoTamil",
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_epub = tmp_path / "body_only.epub"
+    res = convert_pdf_to_epub(
+        pdf_path,
+        out_epub,
+        start_page=3,
+        title="கதைத் தொகுப்பு",
+        authors="ஆசிரியர்",
+        build_dir=tmp_path / "build",
+        ocr_engine=_NeverRunOcrEngine(),
+    )
+
+    assert res.total_pages == 3
+    assert res.blank_pages == 2
+    assert res.direct_pages == 1
+    assert res.ocr_pages == 0
+    assert res.page_modes[0] == (1, ExtractionMode.BLANK, "before_start_page")
+    assert res.page_modes[1] == (2, ExtractionMode.BLANK, "before_start_page")
+    assert res.page_modes[2][1] == ExtractionMode.DIRECT
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ch_text = zf.read("OEBPS/xhtml/ch_001.xhtml").decode("utf-8")
+        assert "முதல் கதை இங்கிருந்து தொடங்குகிறது." in ch_text
+        assert "உரிமைப் பக்கம்" not in ch_text
+
+    with pytest.raises(ValueError, match=">= 1"):
+        convert_pdf_to_epub(pdf_path, out_epub, start_page=0, build_dir=tmp_path / "build")
+
+    with pytest.raises(ValueError, match="exceeds total PDF pages"):
+        convert_pdf_to_epub(pdf_path, out_epub, start_page=10, build_dir=tmp_path / "build")
+
+
+def test_e2e_tscii_pdf_converts_without_ocr(tmp_path: Path):
+    font_path = _tamil_font_path()
+    pdf_path = tmp_path / "tscii_book.pdf"
+
+    doc = pymupdf.open()
+    # Page 1: Hybrid PDF-TSCII (like Jayakanthan / Pustaka TSCII PDFs)
+    p1 = doc.new_page()
+    p1.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p1.insert_textbox(pymupdf.Rect(140, 60, 460, 110), "nெரn\\ (1958)", fontname="NotoTamil", fontsize=20)
+    p1.insert_textbox(
+        pymupdf.Rect(60, 130, 530, 400),
+        "ெஜயகாUதV ெதாeW{ ைம பSணMe. அUத அOjMfடX நUதவனX.",
+        fontname="NotoTamil",
+        fontsize=12,
+    )
+    # Page 2: Standard TSCII 1.7
+    p2 = doc.new_page()
+    p2.insert_textbox(
+        pymupdf.Rect(60, 130, 530, 400),
+        "¾¢ÕìÌÈû ¦¸¡ §¸¡ ¾¢ÕìÌÈû ¦¸¡ §¸¡ ¾¢ÕìÌÈû",
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out_epub = tmp_path / "tscii_book.epub"
+    res = convert_pdf_to_epub(
+        pdf_path,
+        out_epub,
+        title="TSCII சோதனை",
+        authors="ஆசிரியர்",
+        build_dir=tmp_path / "build",
+        ocr_engine=_NeverRunOcrEngine(),
+    )
+
+    assert res.tscii_pages == 2
+    assert res.ocr_pages == 0
+    assert out_epub.is_file()
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ch1 = zf.read("OEBPS/xhtml/ch_001.xhtml").decode("utf-8")
+        assert "டிரெடில் (1958)" in ch1
+        assert "ஜெயகாந்தன்" in ch1
+        assert "தொகுப்பு" in ch1
+        assert "அச்சுக்கூடம்" in ch1
+        assert "திருக்குறள் கொ கோ" in ch1
+        assert not any(0x7F <= ord(c) <= 0x9F for c in ch1)
