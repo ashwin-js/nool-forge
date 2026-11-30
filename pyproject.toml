@@ -1,5 +1,5 @@
 [project]
-name = "noolforge"
+name = "nool-forge"
 version = "0.1.0"
 description = "Transform Tamil PDFs into clean, Kindle-friendly EPUB 3 books with automatic local OCR fallback."
 readme = "README.md"
