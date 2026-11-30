@@ -25,6 +25,15 @@ class OcrPolicy(str, Enum):
     NEVER = "never"
 
 
+class CoverMode(str, Enum):
+    """Cover sourcing mode for EPUB generation."""
+
+    AUTO = "auto"
+    PDF = "pdf"
+    GENERATE = "generate"
+    NONE = "none"
+
+
 @dataclass
 class PageLine:
     """A single visual text line with PDF-point bounding box and font metadata."""
@@ -115,6 +124,7 @@ class BookMetadata:
     title: str
     authors: str
     publisher: str = ""
+    subtitle: str = ""
     language: str = "ta"
     identifier: str = ""
     toc_outline: list[tuple[int, str, int]] = field(default_factory=list)  # (level, title, 1-based page)

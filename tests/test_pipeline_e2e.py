@@ -3,11 +3,13 @@
 from pathlib import Path
 import zipfile
 
+from lxml import etree
+from PIL import Image
 import pytest
 import pymupdf
 
-from noolforge.cli import convert_pdf_to_epub
-from noolforge.models import ExtractionMode, OcrPolicy
+from noolforge.cli import convert_pdf_to_epub, main
+from noolforge.models import CoverMode, ExtractionMode, OcrPolicy
 from noolforge.ocr_engine import OcrConfig, TamilOcrEngine
 from noolforge.styles import resolve_font_files
 
@@ -262,3 +264,109 @@ def test_e2e_tscii_pdf_converts_without_ocr(tmp_path: Path):
         assert "அச்சுக்கூடம்" in ch1
         assert "திருக்குறள் கொ கோ" in ch1
         assert not any(0x7F <= ord(c) <= 0x9F for c in ch1)
+
+
+def _assert_epub_ocf_with_cover(epub_path: Path, expected_cover_entry: str) -> None:
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        names = zf.namelist()
+        assert names[0] == "mimetype"
+        assert zf.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+        for req in (
+            "META-INF/container.xml",
+            "OEBPS/content.opf",
+            "OEBPS/nav.xhtml",
+            "OEBPS/toc.ncx",
+            "OEBPS/xhtml/cover.xhtml",
+            expected_cover_entry,
+        ):
+            assert req in names
+        for name in names:
+            if name.endswith((".xml", ".opf", ".ncx", ".xhtml")):
+                etree.fromstring(zf.read(name))
+        opf = etree.fromstring(zf.read("OEBPS/content.opf"))
+        ns = {"opf": "http://www.idpf.org/2007/opf"}
+        assert opf.xpath("//opf:item[@properties='cover-image']", namespaces=ns)
+        assert opf.xpath("//opf:meta[@name='cover' and @content='cover-image']", namespaces=ns)
+
+
+def test_e2e_cover_mode_generate_and_pdf_ocf_compliance(tmp_path: Path):
+    font_path = _tamil_font_path()
+    cover_png = tmp_path / "p1_cover.png"
+    Image.new("RGB", (500, 750), (35, 20, 48)).save(cover_png)
+
+    pdf_path = tmp_path / "cover_modes.pdf"
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=400, height=600)
+    p1.insert_image(p1.rect, filename=str(cover_png))
+    p2 = doc.new_page(width=400, height=600)
+    p2.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p2.insert_textbox(
+        pymupdf.Rect(50, 80, 350, 400),
+        "1. முதல் அத்தியாயம்\nதமிழ் புத்தகத்தின் முதல் பத்தி.",
+        fontname="NotoTamil",
+        fontsize=14,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 1. --cover-mode pdf extracts cover image cleanly
+    epub_pdf = tmp_path / "mode_pdf.epub"
+    rc_pdf = main(
+        [
+            str(pdf_path),
+            "-o",
+            str(epub_pdf),
+            "--start-page",
+            "2",
+            "--cover-mode",
+            "pdf",
+            "--title",
+            "அட்டை சோதனை",
+            "--authors",
+            "ஆசிரியர்",
+            "--build-dir",
+            str(tmp_path / "build_pdf"),
+        ]
+    )
+    assert rc_pdf == 0
+    _assert_epub_ocf_with_cover(epub_pdf, "OEBPS/images/cover.png")
+
+    # 2. --cover-mode generate forces procedural cover & exports standalone cover PNG
+    epub_gen = tmp_path / "mode_gen.epub"
+    exported_cover = tmp_path / "exported.png"
+    res_gen = convert_pdf_to_epub(
+        pdf_path,
+        epub_gen,
+        start_page=2,
+        title="உருவாக்கிய அட்டை",
+        authors="ஆசிரியர்",
+        cover_mode=CoverMode.GENERATE,
+        cover_preset="Antique Leather",
+        cover_seed=21,
+        export_cover=exported_cover,
+        build_dir=tmp_path / "build_gen",
+        ocr_engine=_NeverRunOcrEngine(),
+    )
+    assert res_gen.cover_source == "generated"
+    assert res_gen.cover_seed == 21
+    assert exported_cover.is_file()
+    with Image.open(exported_cover) as im:
+        assert im.size == (1600, 2560)
+    _assert_epub_ocf_with_cover(epub_gen, "OEBPS/images/cover.png")
+
+    # 3. --cover-mode none keeps typographic cover fallback
+    epub_none = tmp_path / "mode_none.epub"
+    res_none = convert_pdf_to_epub(
+        pdf_path,
+        epub_none,
+        start_page=2,
+        title="எழுத்து அட்டை",
+        authors="ஆசிரியர்",
+        cover_mode=CoverMode.NONE,
+        build_dir=tmp_path / "build_none",
+        ocr_engine=_NeverRunOcrEngine(),
+    )
+    assert res_none.cover_source == "none"
+    with zipfile.ZipFile(epub_none, "r") as zf:
+        assert "OEBPS/images/cover.png" not in zf.namelist()
+        assert 'class="cover-page"' in zf.read("OEBPS/xhtml/cover.xhtml").decode("utf-8")

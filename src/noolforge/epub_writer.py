@@ -238,15 +238,21 @@ def _render_content_opf(
     book_uid: str,
     metadata: BookMetadata,
     spine_items: list[tuple[str, str]],
-    image_items: list[tuple[str, str, str]],
+    image_items: list[tuple[str, str, str, str | None]],
     font_items: list[tuple[str, str, str]],
     include_inline_toc: bool,
     first_chapter_href: str,
+    cover_image_id: str | None = None,
 ) -> bytes:
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     pub_el = (
         f"\n    <dc:publisher>{escape(metadata.publisher)}</dc:publisher>"
         if metadata.publisher
+        else ""
+    )
+    cover_meta_el = (
+        f'\n    <meta name="cover" content="{escape(cover_image_id)}"/>'
+        if cover_image_id
         else ""
     )
 
@@ -259,9 +265,10 @@ def _render_content_opf(
         manifest_lines.append(
             f'    <item id="{escape(item_id)}" href="{escape(href)}" media-type="application/xhtml+xml"/>'
         )
-    for item_id, href, media_type in image_items:
+    for item_id, href, media_type, props in image_items:
+        props_attr = f' properties="{escape(props)}"' if props else ""
         manifest_lines.append(
-            f'    <item id="{escape(item_id)}" href="{escape(href)}" media-type="{escape(media_type)}"/>'
+            f'    <item id="{escape(item_id)}" href="{escape(href)}" media-type="{escape(media_type)}"{props_attr}/>'
         )
     for item_id, href, media_type in font_items:
         manifest_lines.append(
@@ -291,7 +298,7 @@ def _render_content_opf(
         f'    <dc:identifier id="bookid">{escape(book_uid)}</dc:identifier>\n'
         f"    <dc:title>{escape(metadata.title)}</dc:title>\n"
         f"    <dc:creator>{escape(metadata.authors)}</dc:creator>\n"
-        f"    <dc:language>{escape(metadata.language)}</dc:language>{pub_el}\n"
+        f"    <dc:language>{escape(metadata.language)}</dc:language>{pub_el}{cover_meta_el}\n"
         f'    <meta property="dcterms:modified">{modified}</meta>\n'
         "  </metadata>\n"
         "  <manifest>\n"
@@ -328,6 +335,11 @@ def write_preview_artifacts(
     for idx, img in enumerate(images, 1):
         (images_dir / f"fig_{idx:03d}.{img.ext}").write_bytes(img.data)
 
+    if metadata.cover_image is not None:
+        cover_bytes, cover_ext = metadata.cover_image
+        norm_ext = "jpg" if cover_ext.lower() in ("jpg", "jpeg") else "png"
+        (images_dir / f"cover.{norm_ext}").write_bytes(cover_bytes)
+
     staged_fonts: list[Path] = []
     if font_files:
         fonts_out_dir.mkdir(parents=True, exist_ok=True)
@@ -355,7 +367,7 @@ def write_preview_artifacts(
             "</nav>"
         )
 
-    body_parts = [render_cover_body(metadata), render_colophon_body(metadata, profile)]
+    body_parts = [render_cover_body(metadata, img_prefix=""), render_colophon_body(metadata, profile)]
     if toc_html:
         body_parts.append(toc_html)
     body_parts.append(render_nodes_fragment(nodes, img_prefix=""))
@@ -403,7 +415,10 @@ def write_epub3(
 
     # 1. Cover & colophon
     xhtml_files["xhtml/cover.xhtml"] = _wrap_xhtml(
-        metadata.title, render_cover_body(metadata), metadata.language, "../styles/styles.css"
+        metadata.title,
+        render_cover_body(metadata, img_prefix="../"),
+        metadata.language,
+        "../styles/styles.css",
     )
     spine_items.append(("cover", "xhtml/cover.xhtml"))
 
@@ -441,12 +456,22 @@ def write_epub3(
     # 4. Assets (CSS, images, fonts)
     css_bytes = render_css(font_files, font_url_prefix="../fonts/").encode("utf-8")
 
-    image_items: list[tuple[str, str, str]] = []
+    image_items: list[tuple[str, str, str, str | None]] = []
     image_payloads: dict[str, bytes] = {}
+    cover_image_id: str | None = None
+    if metadata.cover_image is not None:
+        cover_bytes, cover_ext = metadata.cover_image
+        norm_ext = "jpg" if cover_ext.lower() in ("jpg", "jpeg") else "png"
+        cover_href = f"images/cover.{norm_ext}"
+        cover_media = "image/jpeg" if norm_ext == "jpg" else "image/png"
+        cover_image_id = "cover-image"
+        image_items.append((cover_image_id, cover_href, cover_media, "cover-image"))
+        image_payloads[cover_href] = cover_bytes
+
     for idx, img in enumerate(images, 1):
         href = f"images/fig_{idx:03d}.{img.ext}"
         media_type = "image/jpeg" if img.ext == "jpg" else "image/png"
-        image_items.append((f"img-{idx:03d}", href, media_type))
+        image_items.append((f"img-{idx:03d}", href, media_type, None))
         image_payloads[href] = img.data
 
     font_items: list[tuple[str, str, str]] = []
@@ -467,6 +492,7 @@ def write_epub3(
         font_items=font_items,
         include_inline_toc=include_inline_toc,
         first_chapter_href=chapters[0].filename if chapters else "xhtml/cover.xhtml",
+        cover_image_id=cover_image_id,
     )
 
     container_xml = (

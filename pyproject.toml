@@ -13,6 +13,8 @@ dependencies = [
     "open-tamil>=1.1",
     "pillow>=10.0",
     "pymupdf>=1.24",
+    "resvg-py>=0.2",
+    "uharfbuzz>=0.39",
 ]
 
 [project.scripts]

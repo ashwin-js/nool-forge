@@ -315,6 +315,84 @@ def _coalesce_adjacent_blocks(blocks: list[PageBlock], page_width: float) -> lis
     return merged
 
 
+def _normalize_image_bytes(raw_bytes: bytes, ext: str) -> tuple[bytes, str]:
+    """Normalize extracted or loaded image bytes to JPEG or PNG."""
+    norm = ext.lower().lstrip(".")
+    if norm in ("jpeg", "jpg"):
+        return raw_bytes, "jpg"
+    if norm == "png":
+        return raw_bytes, "png"
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        buf = io.BytesIO()
+        im.convert("RGB").save(buf, format="PNG")
+        return buf.getvalue(), "png"
+
+
+def load_external_cover_image(image_path: Path) -> tuple[bytes, str]:
+    """Load an external cover image file as normalized (bytes, 'jpg'|'png')."""
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Cover image does not exist: {image_path}")
+    raw_bytes = image_path.read_bytes()
+    ext = image_path.suffix.lower().lstrip(".") or "png"
+    if ext not in ("jpg", "jpeg", "png"):
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            ext = (im.format or "PNG").lower()
+    return _normalize_image_bytes(raw_bytes, ext)
+
+
+def extract_pdf_cover_image(
+    doc: pymupdf.Document,
+    page_num: int = 1,
+    allow_rasterize: bool = False,
+) -> tuple[bytes, str] | None:
+    """Extract a prominent embedded cover image from page_num, optionally rasterizing the page."""
+    if page_num < 1 or page_num > len(doc):
+        raise ValueError(f"Cover page {page_num} out of range (1..{len(doc)})")
+
+    page = doc[page_num - 1]
+    page_rect = page.rect
+    page_area = max(1.0, float(page_rect.width * page_rect.height))
+    non_ws_chars = len(re.sub(r"\s+", "", page.get_text("text") or ""))
+    min_coverage = 0.35 if non_ws_chars < 60 else 0.55
+
+    best_score = (0.0, 0)
+    best_xref = 0
+    for info in page.get_image_info(xrefs=True):
+        xref = int(info.get("xref", 0))
+        bbox = info.get("bbox")
+        if xref <= 0 or not bbox:
+            continue
+        pw = int(info.get("width", 0))
+        ph = int(info.get("height", 0))
+        if pw < 64 or ph < 64:
+            continue
+        clipped = pymupdf.Rect(bbox) & page_rect
+        if clipped.is_empty:
+            continue
+        coverage = float(clipped.width * clipped.height) / page_area
+        if coverage < min_coverage:
+            continue
+        score = (coverage, pw * ph)
+        if score > best_score:
+            best_score = score
+            best_xref = xref
+
+    if best_xref > 0:
+        extracted = doc.extract_image(best_xref)
+        if extracted and extracted.get("image"):
+            return _normalize_image_bytes(
+                bytes(extracted["image"]),
+                str(extracted.get("ext", "png")),
+            )
+
+    if allow_rasterize:
+        target_dpi = min(400, max(250, round(1600.0 * 72.0 / max(1.0, float(page_rect.width)))))
+        pix = page.get_pixmap(dpi=target_dpi, alpha=False)
+        return pix.tobytes("png"), "png"
+
+    return None
+
+
 def extract_page_images(
     doc: pymupdf.Document,
     page: pymupdf.Page,
@@ -343,16 +421,10 @@ def extract_page_images(
         extracted = doc.extract_image(xref)
         if not extracted or not extracted.get("image"):
             continue
-        raw_bytes = bytes(extracted["image"])
-        ext = str(extracted.get("ext", "png")).lower()
-        if ext in ("jpeg", "jpg"):
-            ext = "jpg"
-        elif ext != "png":
-            with Image.open(io.BytesIO(raw_bytes)) as im:
-                buf = io.BytesIO()
-                im.convert("RGB").save(buf, format="PNG")
-                raw_bytes = buf.getvalue()
-                ext = "png"
+        raw_bytes, ext = _normalize_image_bytes(
+            bytes(extracted["image"]),
+            str(extracted.get("ext", "png")),
+        )
 
         seen_xrefs.add(xref)
         images.append(PageImage(data=raw_bytes, ext=ext, x1=x1, y1=y1, x2=x2, y2=y2))

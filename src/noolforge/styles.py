@@ -9,8 +9,15 @@ from pathlib import Path
 from noolforge.models import BookMetadata, BookProfile, ContentNode
 
 
-def resolve_font_files(fonts_dir: Path | None = None) -> list[Path]:
-    """Locate .ttf/.otf Tamil font files from explicit directory or bundled package fonts."""
+_COVER_ONLY_FONT_PREFIXES = ("NotoSerif-", "CormorantGaramond-")
+
+
+def resolve_font_files(
+    fonts_dir: Path | None = None,
+    *,
+    include_display: bool = False,
+) -> list[Path]:
+    """Locate .ttf/.otf font files from explicit directory or bundled package fonts."""
     candidates: list[Path] = []
     if fonts_dir is not None and fonts_dir.is_dir():
         candidates.extend(sorted(fonts_dir.iterdir()))
@@ -20,13 +27,21 @@ def resolve_font_files(fonts_dir: Path | None = None) -> list[Path]:
             for entry in sorted(pkg_fonts.iterdir(), key=lambda p: p.name):
                 candidates.append(Path(str(entry)))
 
-    return [
+    fonts = [
         fp
         for fp in candidates
         if fp.is_file()
         and fp.suffix.lower() in (".ttf", ".otf")
         and not fp.name.endswith("Zone.Identifier")
     ]
+    if fonts_dir is None and not include_display:
+        fonts = [fp for fp in fonts if not fp.name.startswith(_COVER_ONLY_FONT_PREFIXES)]
+    return fonts
+
+
+def resolve_cover_font_files(fonts_dir: Path | None = None) -> list[Path]:
+    """Locate all bundled or custom fonts available for cover rendering."""
+    return resolve_font_files(fonts_dir=fonts_dir, include_display=True)
 
 
 def render_css(font_files: list[Path], font_url_prefix: str = "../fonts/") -> str:
@@ -44,6 +59,10 @@ def render_css(font_files: list[Path], font_url_prefix: str = "../fonts/") -> st
         elif "NotoSansTamil" in name:
             family = "Noto Sans Tamil"
             has_sans = True
+        elif "NotoSerif" in name:
+            family = "Noto Serif"
+        elif "CormorantGaramond" in name:
+            family = "Cormorant Garamond"
         else:
             family = fp.stem.split("-")[0]
             has_serif = True
@@ -109,6 +128,24 @@ h2.section-title {{
   margin: 1.2em 0 0.65em 0;
 }}
 
+section.cover-image-page {{
+  margin: 0;
+  padding: 0;
+  text-align: center;
+  page-break-after: always;
+  break-after: page;
+}}
+
+section.cover-image-page img {{
+  display: block;
+  margin: 0 auto;
+  max-width: 100%;
+  max-height: 98vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}}
+
 section.cover-page {{
   text-align: center;
   padding: 3em 1.2em;
@@ -126,6 +163,16 @@ section.cover-page {{
   text-indent: 0;
   text-align: center;
   margin: 0.8em 0;
+}}
+
+.cover-subtitle {{
+  font-family: {body_stack};
+  font-size: 1.15em;
+  line-height: 1.4;
+  text-indent: 0;
+  text-align: center;
+  color: #444;
+  margin: 0.2em 0 0.8em 0;
 }}
 
 .cover-ornament {{
@@ -249,8 +296,25 @@ figure.image figcaption {{
 """
 
 
-def render_cover_body(metadata: BookMetadata) -> str:
-    """Render semantic typographic cover section."""
+def render_cover_body(metadata: BookMetadata, img_prefix: str = "../") -> str:
+    """Render full-bleed cover image section or semantic typographic cover fallback."""
+    if metadata.cover_image is not None:
+        _, ext = metadata.cover_image
+        norm_ext = "jpg" if ext.lower() in ("jpg", "jpeg") else "png"
+        src = f"{img_prefix}images/cover.{norm_ext}"
+        alt_parts = [p for p in (metadata.title, metadata.authors) if p]
+        alt = " — ".join(alt_parts) or "Book Cover"
+        return (
+            '<section class="cover-image-page" id="cover-page">\n'
+            f'  <img src="{escape(src)}" alt="{escape(alt)}"/>\n'
+            "</section>"
+        )
+
+    sub_html = (
+        f'\n  <p class="cover-subtitle">{escape(metadata.subtitle)}</p>'
+        if metadata.subtitle
+        else ""
+    )
     pub_html = (
         f'\n  <p class="cover-publisher">{escape(metadata.publisher)}</p>'
         if metadata.publisher
@@ -258,7 +322,7 @@ def render_cover_body(metadata: BookMetadata) -> str:
     )
     return (
         '<section class="cover-page" id="cover-page">\n'
-        f'  <p class="cover-title">{escape(metadata.title)}</p>\n'
+        f'  <p class="cover-title">{escape(metadata.title)}</p>{sub_html}\n'
         '  <p class="cover-ornament">* * *</p>\n'
         f'  <p class="cover-author">{escape(metadata.authors)}</p>'
         f"{pub_html}\n"
