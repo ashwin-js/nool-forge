@@ -1,6 +1,6 @@
 # NoolForge Architecture
 
-NoolForge implements a local, two-path PDF-to-EPUB 3 pipeline that chooses automatically between direct PDF text extraction and on-device Tamil OCR per page, paired with an EPUB 3 cover extraction and procedural cover design engine.
+NoolForge implements a multi-path PDF-to-EPUB 3 pipeline that chooses automatically between direct PDF text extraction, TSCII decoding, and PaddleOCR (local PP-OCRv5 Tamil by default, or Baidu AI Studio / OpenParser APIs when a token is provided) per page, paired with an EPUB 3 cover extraction and procedural cover design engine.
 
 ---
 
@@ -10,7 +10,7 @@ NoolForge implements a local, two-path PDF-to-EPUB 3 pipeline that chooses autom
 flowchart LR
     PDF["Source PDF"] --> CLASSIFY["pdf_ingest.py<br/>(Per-page extractability + cover check)"]
     CLASSIFY -->|"Clean Unicode Tamil / valid text"| DIRECT["Direct Extraction<br/>(PyMuPDF text, fonts, TOC, images)"]
-    CLASSIFY -->|"Scanned / Corrupted / Legacy font"| OCR["ocr_engine.py<br/>(Local ocr_tamil CRAFT + PARSeq + cache)"]
+    CLASSIFY -->|"Scanned / Corrupted / Legacy font"| OCR["ocr_engine.py<br/>(Local PP-OCRv5 Tamil or Baidu/OpenParser API + v2 cache)"]
     CLASSIFY -->|"Cover found / --cover-page"| COVER_PDF["Extracted / Rasterized Cover"]
     CLASSIFY -->|"No cover / --cover-mode generate"| COVER_GEN["cover/ Engine<br/>(SVG + resvg-py 1600x2560)"]
     DIRECT --> IR["PageData IR"]
@@ -32,7 +32,7 @@ flowchart LR
 | [models.py](file:///home/ashwin/nool-forge/src/noolforge/models.py) | Shared IR dataclasses (`ExtractionMode`, `CoverMode`, `PageData`, `PageBlock`, `ContentNode`, `BookProfile`). |
 | [pdf_ingest.py](file:///home/ashwin/nool-forge/src/noolforge/pdf_ingest.py) | Per-page extractability classifier, cover image extraction/rasterization, direct PyMuPDF extraction, and OCR PNG rendering. |
 | [tscii_converter.py](file:///home/ashwin/nool-forge/src/noolforge/tscii_converter.py) | Detects and converts standard TSCII 1.7 and hybrid PDF-TSCII pages to Unicode Tamil without OCR. |
-| [ocr_engine.py](file:///home/ashwin/nool-forge/src/noolforge/ocr_engine.py) | Lazy local `ocr_tamil` (`gnana70/tamil_ocr`) wrapper with per-page JSON caching and column-aware block reconstruction. |
+| [ocr_engine.py](file:///home/ashwin/nool-forge/src/noolforge/ocr_engine.py) | Dual-mode PaddleOCR wrapper (local `PP-OCRv5_mobile_det` + `ta_PP-OCRv5_mobile_rec` by default, or Baidu AI Studio / OpenParser cloud APIs when env tokens are set) with per-page v2 JSON caching and column-aware block reconstruction. |
 | [tamil_text.py](file:///home/ashwin/nool-forge/src/noolforge/tamil_text.py) | Tamil morphological line-wrap rejoining (`should_join_without_space`), interior corpus `vocab`, and NFC text normalization. |
 | [layout.py](file:///home/ashwin/nool-forge/src/noolforge/layout.py) | Margin header/footer stripping, chapter/heading classification, poems, lists, figures, and cross-page paragraph merging. |
 | [styles.py](file:///home/ashwin/nool-forge/src/noolforge/styles.py) | Bundled Noto Tamil `@font-face` CSS and cover/body XHTML fragment rendering. |

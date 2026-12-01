@@ -2,13 +2,17 @@
 
 **Forging Tamil literature for the digital age.**
 
-NoolForge converts Tamil PDFs directly into clean, reflowable, Kindle-friendly EPUB 3 books on your local machine—without cloud OCR APIs or external Calibre dependencies.
+NoolForge converts Tamil PDFs directly into clean, reflowable, Kindle-friendly EPUB 3 books—running locally by default with optional free-tier cloud OCR APIs and zero external Calibre dependencies.
 
 ## Features
 
 - **Smart Per-Page Routing (`DIRECT`, `TSCII`, `OCR`)**: Inspects each PDF page with PyMuPDF (`pymupdf`). Clean Unicode Tamil PDFs are extracted directly in seconds with zero OCR overhead.
 - **Automatic TSCII-to-Unicode Conversion**: Detects both standard TSCII 1.7 (`open-tamil`) and hybrid PDF-TSCII glyph encodings (visual-order / partial-Unicode TSCII PDFs) and converts them directly to clean Unicode Tamil without invoking OCR.
-- **Local Tamil OCR Fallback (`ocr_tamil`)**: Automatically triggers [`gnana70/tamil_ocr`](https://github.com/gnana70/tamil_ocr) (CRAFT + PARSeq) only on pages where text is scanned/image-only, corrupted (`\ufffd`, PUA, unresolved CID), or uses non-TSCII legacy fonts (e.g., Bamini, TAB, TAM, Vanavil).
+- **Dual-Mode PaddleOCR Fallback (Local Default + Cloud API)**: Automatically runs OCR only on pages where text is scanned/image-only, corrupted (`\ufffd`, PUA, unresolved CID), or uses non-TSCII legacy fonts (e.g., Bamini, TAB, TAM, Vanavil):
+  - **Local Model (Default)**: Uses PaddleOCR 3.x with `PP-OCRv5_mobile_det` + `ta_PP-OCRv5_mobile_rec` downloaded from Hugging Face (or custom local/HF checkpoints via `--ocr-rec-hf-repo` / `--ocr-rec-model-dir`).
+  - **Cloud API Mode (Auto-enabled via Env Token)**: Automatically switches to cloud document parsing when an API token is set in your environment:
+    1. **Baidu AI Studio** (`AISTUDIO_ACCESS_TOKEN`, `BAIDU_AISTUDIO_TOKEN`, or `PADDLEOCR_ACCESS_TOKEN`) — default model `PaddleOCR-VL-1.6`.
+    2. **OpenParser** (`OPENPARSER_API_KEY`) — default model `paddleocr-vl-1.6`.
 - **Tamil Morphological Line-Wrap Repair**: Rejoins broken print-wrapped Tamil words using Unicode combining/pulli rules, bound suffixes, and corpus interior vocabulary verification, while preserving colloquial Tamil.
 - **EPUB 3 Cover Extraction & Procedural Cover Engine**:
   - Automatically extracts embedded cover art from page 1 (or `--cover-page N`, even when `--start-page > 1` skips front matter) and embeds it with EPUB 3 `properties="cover-image"`, Kindle `<meta name="cover">`, and full-bleed `cover.xhtml`.
@@ -41,6 +45,11 @@ uv run nool-forge book.pdf -o book.epub --cover-mode generate \
 # Force OCR or disable OCR explicitly
 uv run nool-forge book.pdf --ocr always
 uv run nool-forge book.pdf --ocr never
+
+# Use Baidu AI Studio or OpenParser API automatically when token is set (or force local)
+export AISTUDIO_ACCESS_TOKEN="..."   # or export OPENPARSER_API_KEY="..."
+uv run nool-forge book.pdf -o book.epub --verbose
+uv run nool-forge book.pdf -o book.epub --ocr-mode local
 
 # Override metadata or inspect clean.html + word_joins_audit.txt before packaging
 uv run nool-forge book.pdf --title "நூலின் தலைப்பு" --authors "ஆசிரியர்" --prepare-only

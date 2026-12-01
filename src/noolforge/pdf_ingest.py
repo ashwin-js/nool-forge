@@ -66,7 +66,7 @@ def classify_page_extractability(
     page: pymupdf.Page,
     ocr_policy: OcrPolicy = OcrPolicy.AUTO,
 ) -> tuple[ExtractionMode, str]:
-    """Classify whether a PDF page can be extracted directly or requires local OCR."""
+    """Classify whether a PDF page can be extracted directly or requires OCR."""
     text_dict = page.get_text("dict")
     image_infos = page.get_image_info(xrefs=True)
     page_area = max(1.0, float(page.rect.width * page.rect.height))
@@ -522,7 +522,7 @@ def render_page_for_ocr(
     dpi: int = 220,
     max_pixel_side: int = 2200,
 ) -> tuple[int, int]:
-    """Render a PDF page to an RGB PNG image sized appropriately for local OCR."""
+    """Render a PDF page to an RGB PNG image sized appropriately for OCR."""
     rect = page.rect
     scale = dpi / 72.0
     max_pt = max(float(rect.width), float(rect.height), 1.0)

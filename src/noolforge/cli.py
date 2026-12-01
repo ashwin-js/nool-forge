@@ -33,11 +33,13 @@ from noolforge.models import (
     BookMetadata,
     CoverMode,
     ExtractionMode,
+    OcrMode,
     OcrPolicy,
+    OcrProvider,
     PageData,
     load_book_profile,
 )
-from noolforge.ocr_engine import OcrConfig, TamilOcrEngine, compute_pdf_fingerprint
+from noolforge.ocr_engine import OcrConfig, PaddleOcrEngine, compute_pdf_fingerprint
 from noolforge.pdf_ingest import (
     classify_page_extractability,
     extract_book_metadata,
@@ -66,6 +68,7 @@ class ConversionResult:
     cover_source: str = "none"
     cover_seed: int | None = None
     cover_preset: str | None = None
+    ocr_backend: str = ""
 
 
 def _is_interactive_tty() -> bool:
@@ -217,7 +220,7 @@ def convert_pdf_to_epub(
     profile_path: Path | None = None,
     prepare_only: bool = False,
     verbose: bool = False,
-    ocr_engine: TamilOcrEngine | None = None,
+    ocr_engine: PaddleOcrEngine | None = None,
     cover_mode: CoverMode = CoverMode.AUTO,
     cover_page: int | None = None,
     cover_image: Path | None = None,
@@ -245,14 +248,16 @@ def convert_pdf_to_epub(
         raise ValueError(f"--start-page must be >= 1 (got {effective_start})")
 
     pdf_fingerprint = compute_pdf_fingerprint(pdf_path)
-    engine = ocr_engine or TamilOcrEngine(config=ocr_config or OcrConfig(), cache_dir=cache_dir)
+    engine = ocr_engine or PaddleOcrEngine(config=ocr_config or OcrConfig(), cache_dir=cache_dir)
 
-    pages: list[PageData] = []
+    page_slots: dict[int, PageData] = {}
+    ocr_specs: list[tuple[int, pymupdf.Page, str]] = []
     page_modes: list[tuple[int, ExtractionMode, str]] = []
     direct_count = 0
     tscii_count = 0
     ocr_count = 0
     blank_count = 0
+    ocr_backend_summary = ""
 
     with pymupdf.open(pdf_path) as doc:
         metadata = extract_book_metadata(doc, pdf_path)
@@ -298,14 +303,12 @@ def convert_pdf_to_epub(
                 page_modes.append((idx, ExtractionMode.BLANK, reason))
                 if verbose:
                     print(f"Page {idx:>3}/{total_pages}: SKIP   ({reason})")
-                pages.append(
-                    PageData(
-                        page_num=idx,
-                        width=float(page.rect.width),
-                        height=float(page.rect.height),
-                        mode=ExtractionMode.BLANK,
-                        reason=reason,
-                    )
+                page_slots[idx] = PageData(
+                    page_num=idx,
+                    width=float(page.rect.width),
+                    height=float(page.rect.height),
+                    mode=ExtractionMode.BLANK,
+                    reason=reason,
                 )
                 continue
 
@@ -316,27 +319,45 @@ def convert_pdf_to_epub(
 
             if mode == ExtractionMode.BLANK:
                 blank_count += 1
-                pages.append(
-                    PageData(
-                        page_num=idx,
-                        width=float(page.rect.width),
-                        height=float(page.rect.height),
-                        mode=ExtractionMode.BLANK,
-                        reason=reason,
-                    )
+                page_slots[idx] = PageData(
+                    page_num=idx,
+                    width=float(page.rect.width),
+                    height=float(page.rect.height),
+                    mode=ExtractionMode.BLANK,
+                    reason=reason,
                 )
             elif mode == ExtractionMode.DIRECT:
                 direct_count += 1
-                pages.append(extract_direct_page(doc, page, idx, reason=reason))
+                page_slots[idx] = extract_direct_page(doc, page, idx, reason=reason)
             elif mode == ExtractionMode.TSCII:
                 tscii_count += 1
-                pages.append(extract_tscii_page(doc, page, idx, reason=reason))
+                page_slots[idx] = extract_tscii_page(doc, page, idx, reason=reason)
             else:
                 ocr_count += 1
-                if not verbose:
-                    print(f"OCR page {idx}/{total_pages} ({reason})...", flush=True)
-                pages.append(
-                    engine.process_page(
+                ocr_specs.append((idx, page, reason))
+
+        if ocr_specs:
+            if hasattr(engine, "resolve_backend"):
+                ocr_backend_summary = engine.resolve_backend().summary
+            if verbose:
+                label = ocr_backend_summary or "custom"
+                print(f"OCR backend: {label} ({len(ocr_specs)} page(s))")
+            elif ocr_backend_summary:
+                print(f"OCR ({ocr_backend_summary}): processing {len(ocr_specs)} page(s)...", flush=True)
+
+            if hasattr(engine, "process_pages") and type(engine).process_page is PaddleOcrEngine.process_page:
+                ocr_results = engine.process_pages(
+                    doc,
+                    ocr_specs,
+                    pdf_fingerprint=pdf_fingerprint,
+                    scratch_dir=scratch_dir,
+                )
+                page_slots.update(ocr_results)
+            else:
+                for idx, page, reason in ocr_specs:
+                    if not verbose:
+                        print(f"OCR page {idx}/{total_pages} ({reason})...", flush=True)
+                    page_slots[idx] = engine.process_page(
                         doc,
                         page,
                         idx,
@@ -344,7 +365,8 @@ def convert_pdf_to_epub(
                         scratch_dir=scratch_dir,
                         reason=reason,
                     )
-                )
+
+        pages = [page_slots[idx] for idx in range(1, total_pages + 1)]
 
     if export_cover is not None:
         _write_exported_cover(export_cover, metadata.cover_image, cover_svg)
@@ -393,6 +415,7 @@ def convert_pdf_to_epub(
         cover_source=cover_source,
         cover_seed=used_cover_seed,
         cover_preset=used_cover_preset,
+        ocr_backend=ocr_backend_summary,
     )
 
 
@@ -415,8 +438,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nool-forge",
         description=(
-            "Convert a Tamil PDF into a Kindle-friendly EPUB 3 book, using local "
-            "ocr_tamil only on pages where Tamil text is not cleanly extractable."
+            "Convert a Tamil PDF into a Kindle-friendly EPUB 3 book, using PaddleOCR "
+            "(local PP-OCRv5 or cloud API) only on pages where Tamil text is not cleanly extractable."
         ),
     )
     parser.add_argument("input_pdf", nargs="?", help="Path to source Tamil PDF file")
@@ -431,22 +454,69 @@ def build_parser() -> argparse.ArgumentParser:
         default=OcrPolicy.AUTO.value,
         help="OCR trigger mode: auto (only unextractable pages), always, or never",
     )
+    parser.add_argument(
+        "--ocr-mode",
+        choices=[m.value for m in OcrMode],
+        default=OcrMode.AUTO.value,
+        help="OCR backend mode: auto (API if env token is set, else local), local, or api",
+    )
+    parser.add_argument(
+        "--ocr-provider",
+        choices=[p.value for p in OcrProvider],
+        default=OcrProvider.AUTO.value,
+        help="Cloud OCR provider when API mode is active: auto (Baidu first, then OpenParser), baidu, or openparser",
+    )
     parser.add_argument("--ocr-dpi", type=int, default=220, help="DPI when rendering pages for OCR")
     parser.add_argument(
         "--ocr-device",
-        choices=["auto", "cpu", "cuda"],
+        choices=["auto", "cpu", "gpu", "cuda"],
         default="auto",
-        help="Compute device for ocr_tamil",
+        help="Compute device for local PaddleOCR",
     )
-    parser.add_argument("--ocr-batch-size", type=int, default=32, help="PARSeq recognition batch size")
     parser.add_argument(
-        "--ocr-recognize-thres",
+        "--ocr-score-thres",
         type=float,
-        default=0.55,
-        help="Minimum word recognition confidence for ocr_tamil (0.0-1.0)",
+        default=0.35,
+        help="Minimum OCR text confidence threshold (0.0-1.0)",
     )
-    parser.add_argument("--tamil-model-path", default=None, help="Local PARSeq Tamil checkpoint path")
-    parser.add_argument("--detect-model-path", default=None, help="Local CRAFT detector weights path")
+    parser.add_argument(
+        "--ocr-det-model",
+        default="PP-OCRv5_mobile_det",
+        help="Local PaddleOCR text detection model name (default: PP-OCRv5_mobile_det)",
+    )
+    parser.add_argument(
+        "--ocr-rec-model",
+        default="ta_PP-OCRv5_mobile_rec",
+        help="Local PaddleOCR Tamil recognition model name (default: ta_PP-OCRv5_mobile_rec)",
+    )
+    parser.add_argument("--ocr-det-model-dir", default=None, help="Local directory for custom PaddleOCR detection weights")
+    parser.add_argument("--ocr-rec-model-dir", default=None, help="Local directory for custom PaddleOCR recognition weights")
+    parser.add_argument(
+        "--ocr-rec-hf-repo",
+        default=None,
+        help="Optional Hugging Face repo ID for custom PaddleOCR recognition weights (downloaded via huggingface_hub)",
+    )
+    parser.add_argument(
+        "--ocr-api-model",
+        default=None,
+        help="Cloud OCR model override (default: PaddleOCR-VL-1.6 for Baidu, paddleocr-vl-1.6 for OpenParser)",
+    )
+    parser.add_argument(
+        "--ocr-api-batch-size",
+        type=int,
+        default=15,
+        help="Max OCR pages bundled per image-only PDF chunk in API mode (default: 15)",
+    )
+    parser.add_argument(
+        "--ocr-doc-orientation",
+        action="store_true",
+        help="Enable document orientation classification in PaddleOCR",
+    )
+    parser.add_argument(
+        "--ocr-textline-orientation",
+        action="store_true",
+        help="Enable textline orientation classification in local PaddleOCR",
+    )
     parser.add_argument(
         "--start-page",
         type=int,
@@ -636,12 +706,20 @@ def main(argv: Iterable[str] | None = None) -> int:
         parser.error("the following arguments are required: input_pdf")
 
     ocr_cfg = OcrConfig(
+        mode=OcrMode(args.ocr_mode),
+        provider=OcrProvider(args.ocr_provider),
         dpi=args.ocr_dpi,
         device=args.ocr_device,
-        batch_size=args.ocr_batch_size,
-        recognize_thres=args.ocr_recognize_thres,
-        tamil_model_path=args.tamil_model_path,
-        detect_model_path=args.detect_model_path,
+        score_thres=args.ocr_score_thres,
+        det_model_name=args.ocr_det_model,
+        rec_model_name=args.ocr_rec_model,
+        det_model_dir=args.ocr_det_model_dir,
+        rec_model_dir=args.ocr_rec_model_dir,
+        rec_hf_repo=args.ocr_rec_hf_repo,
+        use_doc_orientation=args.ocr_doc_orientation,
+        use_textline_orientation=args.ocr_textline_orientation,
+        api_model=args.ocr_api_model,
+        api_batch_size=args.ocr_api_batch_size,
         use_cache=not args.no_cache,
     )
 
@@ -680,10 +758,11 @@ def main(argv: Iterable[str] | None = None) -> int:
     cover_summary = f"Cover: {res.cover_source}"
     if res.cover_preset and res.cover_seed is not None:
         cover_summary += f" (preset={res.cover_preset}, seed={res.cover_seed})"
+    ocr_summary = f" | OCR: {res.ocr_backend}" if res.ocr_backend else ""
     print(
         f"Pages: {res.total_pages} "
         f"(direct={res.direct_pages}, tscii={res.tscii_pages}, ocr={res.ocr_pages}, blank={res.blank_pages}) | "
-        f"Images: {res.images_count} | Word joins: {res.word_joins} | {cover_summary}"
+        f"Images: {res.images_count} | Word joins: {res.word_joins} | {cover_summary}{ocr_summary}"
     )
     print(f"Prepared clean HTML: {res.clean_html_path}")
     if res.output_epub is not None:

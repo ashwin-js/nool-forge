@@ -25,6 +25,22 @@ class OcrPolicy(str, Enum):
     NEVER = "never"
 
 
+class OcrMode(str, Enum):
+    """Execution mode for the PaddleOCR engine."""
+
+    AUTO = "auto"
+    LOCAL = "local"
+    API = "api"
+
+
+class OcrProvider(str, Enum):
+    """Cloud OCR provider selection when API mode is active."""
+
+    AUTO = "auto"
+    BAIDU = "baidu"
+    OPENPARSER = "openparser"
+
+
 class CoverMode(str, Enum):
     """Cover sourcing mode for EPUB generation."""
 
@@ -106,7 +122,7 @@ class PageImage:
 
 @dataclass
 class PageData:
-    """Normalized page representation produced by direct PDF extraction or local OCR."""
+    """Normalized page representation produced by direct PDF extraction or PaddleOCR."""
 
     page_num: int  # 1-based page number
     width: float

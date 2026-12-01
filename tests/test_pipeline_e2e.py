@@ -1,6 +1,8 @@
-"""End-to-end pipeline tests covering direct Unicode PDFs and hybrid OCR fallback."""
+"""End-to-end pipeline tests covering direct Unicode PDFs, TSCII, and dual-mode PaddleOCR."""
 
+import json
 from pathlib import Path
+from typing import Any
 import zipfile
 
 from lxml import etree
@@ -9,34 +11,41 @@ import pytest
 import pymupdf
 
 from noolforge.cli import convert_pdf_to_epub, main
-from noolforge.models import CoverMode, ExtractionMode, OcrPolicy
-from noolforge.ocr_engine import OcrConfig, TamilOcrEngine
+from noolforge.models import CoverMode, ExtractionMode, OcrMode, OcrPolicy
+from noolforge.ocr_engine import OcrConfig, PaddleOcrEngine
 from noolforge.styles import resolve_font_files
 
 
-class _NeverRunOcrEngine(TamilOcrEngine):
+class _NeverRunOcrEngine(PaddleOcrEngine):
     def process_page(self, *args, **kwargs):  # type: ignore[override]
         raise AssertionError("OCR engine should never be invoked on extractable Unicode PDFs")
 
+    def process_pages(self, *args, **kwargs):  # type: ignore[override]
+        raise AssertionError("OCR engine should never be invoked on extractable Unicode PDFs")
 
-class _StubOcrModel:
+
+class _StubLocalPaddleModel:
     def __init__(self) -> None:
         self.calls = 0
 
-    def predict(self, image_paths: list[str]) -> list[list[tuple]]:
+    def predict(self, _image_path: str) -> list[dict[str, Any]]:
         self.calls += 1
-        # Simulate ocr_tamil details=2 output: (text, conf, (poly, line_num))
         return [
-            [
-                ("அத்தியாயம்", 0.96, ([[80, 60], [260, 60], [260, 100], [80, 100]], 1)),
-                ("1", 0.99, ([[275, 60], [305, 60], [305, 100], [275, 100]], 1)),
-                ("இது", 0.94, ([[60, 150], [120, 150], [120, 178], [60, 178]], 2)),
-                ("ஸ்கேன்", 0.93, ([[130, 150], [240, 150], [240, 178], [130, 178]], 2)),
-                ("செய்யப்", 0.92, ([[250, 150], [350, 150], [350, 178], [250, 178]], 2)),
-                ("பட்ட", 0.91, ([[60, 185], [130, 185], [130, 213], [60, 213]], 3)),
-                ("பக்கம்.", 0.95, ([[140, 185], [240, 185], [240, 213], [140, 213]], 3)),
-            ]
-            for _ in image_paths
+            {
+                "res": {
+                    "rec_texts": [
+                        "அத்தியாயம் 1",
+                        "இது ஸ்கேன் செய்யப்",
+                        "பட்ட பக்கம்.",
+                    ],
+                    "rec_scores": [0.97, 0.94, 0.95],
+                    "dt_polys": [
+                        [[80, 60], [305, 60], [305, 100], [80, 100]],
+                        [[60, 150], [350, 150], [350, 178], [60, 178]],
+                        [[60, 185], [240, 185], [240, 213], [60, 213]],
+                    ],
+                }
+            }
         ]
 
 
@@ -85,7 +94,14 @@ def test_e2e_unicode_pdf_skips_ocr(tmp_path: Path):
         assert "1. தமிழ் கதை" in ch_text
 
 
-def test_e2e_hybrid_pdf_routes_only_scanned_page_to_ocr_and_caches(tmp_path: Path):
+def test_e2e_hybrid_pdf_routes_only_scanned_page_to_ocr_and_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("AISTUDIO_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("BAIDU_AISTUDIO_TOKEN", raising=False)
+    monkeypatch.delenv("PADDLEOCR_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("OPENPARSER_API_KEY", raising=False)
+
     font_path = _tamil_font_path()
 
     # Render a scanned PNG for page 1
@@ -113,12 +129,12 @@ def test_e2e_hybrid_pdf_routes_only_scanned_page_to_ocr_and_caches(tmp_path: Pat
     doc.save(str(pdf_path))
     doc.close()
 
-    stub_model = _StubOcrModel()
-    engine = TamilOcrEngine(
-        config=OcrConfig(dpi=150, use_cache=True),
+    stub_model = _StubLocalPaddleModel()
+    engine = PaddleOcrEngine(
+        config=OcrConfig(mode=OcrMode.LOCAL, dpi=150, use_cache=True),
         cache_dir=tmp_path / "build" / "hybrid_book" / "ocr_cache",
     )
-    engine._ocr = stub_model  # inject stub without network weight download
+    engine._local_ocr = stub_model  # inject stub without downloading HF weights
 
     out_epub = tmp_path / "hybrid.epub"
     res = convert_pdf_to_epub(
@@ -135,13 +151,14 @@ def test_e2e_hybrid_pdf_routes_only_scanned_page_to_ocr_and_caches(tmp_path: Pat
     assert res.ocr_pages == 1
     assert res.direct_pages == 1
     assert stub_model.calls == 1
+    assert "local" in res.ocr_backend
 
     with zipfile.ZipFile(out_epub, "r") as zf:
         ch_text = zf.read("OEBPS/xhtml/ch_001.xhtml").decode("utf-8")
         assert "செய்யப்பட்ட" in ch_text
         assert "நேரடியாக PDF-இல்" in ch_text
 
-    # Second run reuses OCR disk cache without calling model again
+    # Second run reuses v2 OCR disk cache without calling model again
     res2 = convert_pdf_to_epub(
         pdf_path,
         out_epub,
@@ -152,6 +169,142 @@ def test_e2e_hybrid_pdf_routes_only_scanned_page_to_ocr_and_caches(tmp_path: Pat
     )
     assert res2.ocr_pages == 1
     assert stub_model.calls == 1
+
+
+def test_e2e_api_mode_chunks_ocr_pages_and_skips_direct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("AISTUDIO_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("BAIDU_AISTUDIO_TOKEN", raising=False)
+    monkeypatch.delenv("PADDLEOCR_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("OPENPARSER_API_KEY", "op_e2e_tok")
+
+    font_path = _tamil_font_path()
+    tmp_doc = pymupdf.open()
+    sp = tmp_doc.new_page(width=400, height=550)
+    sp.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    sp.insert_textbox(pymupdf.Rect(50, 50, 350, 200), "ஸ்கேன் பக்கம்", fontname="NotoTamil", fontsize=16)
+    scan_png = tmp_path / "scan_p.png"
+    sp.get_pixmap(dpi=150, alpha=False).save(str(scan_png))
+    tmp_doc.close()
+
+    pdf_path = tmp_path / "mixed_api.pdf"
+    doc = pymupdf.open()
+    # Page 1: scanned image -> OCR
+    p1 = doc.new_page(width=400, height=550)
+    p1.insert_image(p1.rect, filename=str(scan_png))
+    # Page 2: direct Unicode -> DIRECT (must NOT go to API)
+    p2 = doc.new_page(width=400, height=550)
+    p2.insert_font(fontname="NotoTamil", fontfile=str(font_path))
+    p2.insert_textbox(pymupdf.Rect(40, 80, 360, 250), "நேரடி பக்கம் இரண்டு.", fontname="NotoTamil", fontsize=12)
+    # Page 3: scanned image -> OCR
+    p3 = doc.new_page(width=400, height=550)
+    p3.insert_image(p3.rect, filename=str(scan_png))
+    # Page 4: legacy Bamini-like ASCII text -> OCR (uploaded as rasterized image-PDF, not raw text)
+    p4 = doc.new_page(width=400, height=550)
+    p4.insert_textbox(
+        pymupdf.Rect(40, 80, 360, 250),
+        "jkpo; ehL nghUs; mwpT nkhop gz;ghL gjtp ntsp jkpoh; kdk; " * 2,
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    uploaded_files: list[tuple[str, int]] = []
+
+    class _Resp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._payload = payload
+            self.text = json.dumps(payload, ensure_ascii=False)
+            self.content = self.text.encode("utf-8")
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _MockSession:
+        def post(self, url: str, **kwargs: Any) -> _Resp:
+            assert url == "https://api.openparser.dev/parse"
+            fname, fh, mime = kwargs["files"]["file"]
+            raw_bytes = fh.read()
+            if mime == "application/pdf":
+                with pymupdf.open(stream=raw_bytes, filetype="pdf") as up_doc:
+                    n_pg = len(up_doc)
+                    # Rasterized image-PDF chunk must have zero embedded legacy text
+                    assert all(not p.get_text("text").strip() for p in up_doc)
+                uploaded_files.append((fname, n_pg))
+                return _Resp(
+                    {
+                        "output_format": "openparser@1",
+                        "pages": [
+                            {"number": 1, "width": 400, "height": 550, "unit": "point"},
+                            {"number": 2, "width": 400, "height": 550, "unit": "point"},
+                        ],
+                        "elements": [
+                            {
+                                "id": "p1",
+                                "kind": "text",
+                                "role": "heading",
+                                "text": "அத்தியாயம் 1",
+                                "locations": [{"page_number": 1, "bbox": {"left": 80, "top": 60, "right": 320, "bottom": 100}}],
+                                "confidence": {"score": 0.98},
+                            },
+                            {
+                                "id": "p2",
+                                "kind": "text",
+                                "role": "paragraph",
+                                "text": "மூன்றாவது பக்கம்.",
+                                "locations": [{"page_number": 2, "bbox": {"left": 40, "top": 80, "right": 350, "bottom": 120}}],
+                                "confidence": {"score": 0.97},
+                            },
+                        ],
+                    }
+                )
+            uploaded_files.append((fname, 1))
+            return _Resp(
+                {
+                    "output_format": "openparser@1",
+                    "pages": [{"number": 1, "width": 400, "height": 550, "unit": "point"}],
+                    "elements": [
+                        {
+                            "id": "p4",
+                            "kind": "text",
+                            "role": "paragraph",
+                            "text": "நான்காவது பக்கம் தமிழ்.",
+                            "locations": [{"page_number": 1, "bbox": {"left": 40, "top": 80, "right": 350, "bottom": 120}}],
+                            "confidence": {"score": 0.96},
+                        }
+                    ],
+                }
+            )
+
+    engine = PaddleOcrEngine(
+        config=OcrConfig(dpi=120, api_batch_size=2, use_cache=True),
+        cache_dir=tmp_path / "build" / "mixed_api" / "ocr_cache",
+        session=_MockSession(),  # type: ignore[arg-type]
+    )
+    out_epub = tmp_path / "mixed_api.epub"
+    res = convert_pdf_to_epub(
+        pdf_path,
+        out_epub,
+        title="API சோதனை",
+        authors="ஆசிரியர்",
+        build_dir=tmp_path / "build",
+        ocr_engine=engine,
+    )
+
+    assert res.direct_pages == 1
+    assert res.ocr_pages == 3
+    assert "api/openparser" in res.ocr_backend
+    # 3 OCR pages batched with api_batch_size=2 -> chunk of 2 PDF pages + 1 PNG
+    assert [n for _, n in uploaded_files] == [2, 1]
+
+    with zipfile.ZipFile(out_epub, "r") as zf:
+        ch_text = zf.read("OEBPS/xhtml/ch_001.xhtml").decode("utf-8")
+        assert "நேரடி பக்கம் இரண்டு." in ch_text
+        assert "மூன்றாவது பக்கம்." in ch_text
+        assert "நான்காவது பக்கம் தமிழ்." in ch_text
 
 
 def test_e2e_start_page_skips_cover_without_invoking_ocr(tmp_path: Path):

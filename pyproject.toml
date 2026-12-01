@@ -1,18 +1,22 @@
 [project]
 name = "nool-forge"
 version = "0.1.0"
-description = "Transform Tamil PDFs into clean, Kindle-friendly EPUB 3 books with automatic local OCR fallback."
+description = "Transform Tamil PDFs into clean, Kindle-friendly EPUB 3 books with automatic PaddleOCR fallback (local or API)."
 readme = "README.md"
 authors = [
     { name = "ashwin-js", email = "ashwinjsoff@gmail.com" }
 ]
 requires-python = ">=3.10"
 dependencies = [
+    "fonttools>=4.50",
+    "huggingface-hub>=0.24",
     "lxml>=5.0",
-    "ocr-tamil",
     "open-tamil>=1.1",
+    "paddleocr>=3.0.0",
+    "paddlepaddle>=3.0.0",
     "pillow>=10.0",
     "pymupdf>=1.24",
+    "requests>=2.31",
     "resvg-py>=0.2",
     "uharfbuzz>=0.39",
 ]
